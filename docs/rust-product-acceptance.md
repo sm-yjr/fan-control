@@ -6,6 +6,12 @@
 
 ## 迁移范围
 
+### 2026-11-29：0.7.3 后台常驻 CPU 与唤醒频次优化
+
+本次在 `main` 分支针对菜单栏后台常驻开销进行三项前端性能优化：`AppState::poll_tick` 改为仅在主窗口或浮窗可见时调用 `cx.notify()`，并在创建或重新显示窗口前立即拉取最新快照，消除隐藏 GPUI 窗口的每 500ms 无效重绘；`gpui_ui/mod.rs` 引入零依赖 `WakeSignal`（带等待者归属校验）实现状态栏点击与 URL 回调的即时唤醒，移除每秒 33 次的 30ms 空轮询并保留 500ms 周期采样与安全退出响应；`StatusBarController` 缓存上次 `StatusBarContent` 与界面语言并按字段差异更新，避免内容未变时重复调用 AppKit 菜单栏接口。
+
+底层 `fan-core` 算法、SMC 读写、helper 协议 9、租约与睡眠恢复路径均未改动。本地与 CI 验证覆盖 rustfmt、Clippy（零警告）、全部 Rust 工作区测试（含 Rust 1.98.0 MSRV 及新增事件唤醒与状态栏差异单测）、中英文 `--ui-smoke`、Widget 单元测试、Developer ID 由内到外签名、独立 helper `otool -L` 隔离与 Sparkle 运行时检查。用户明确授权按本地预构建路线发布 `v0.7.3`；真实桌面深浅色与 Liquid Glass 实机观感、VoiceOver 实操、真实硬件写入回读及旧版自动更新实测继续保留未验证状态，不计为通过。
+
 ### 2026-11-26：0.7.2 GPUI 全面质量修复与功能补全
 
 本次在 `main` 分支依据独立代码审计修复 `0.7.1` 的多项高优先级缺陷：前端控制引入全局 `control_epoch` 与按风扇独立的 `fan_epochs` 防止重置/切模式后延迟滑块回写覆盖，统一写前新鲜度校验并显式反馈通道发送错误，曲线编辑器遮罩补齐 `.occlude()` 与事件阻断；同步外观后将 GPUI Kit `Root` 背景置透明让 `NSGlassEffectView` / `NSVisualEffectView` 真正透出，移除 `PopUp` 窗口创建后的 `setStyleMask:` 修改，补齐 `⌘Q` / 延后 `⌘W` / 全局 `Escape`、`window.start_window_move()` 原生拖动及非重入系统对话框；恢复曲线控制源/迟滞/`-20%` 停转/画布拖拽、同机外部两点键盘校准（含冷启动保护与跨机型隔离）、真实时间轴趋势图、虚拟化传感器搜索与分组显示、浮窗曲线保护、拖拽起点守卫、VoiceOver 开关标签与完整中英文翻译，并收紧 `fan-licenses` 显式固定包哈希/许可证校验。

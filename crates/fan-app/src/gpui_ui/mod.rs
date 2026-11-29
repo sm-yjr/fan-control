@@ -26,9 +26,12 @@ use objc2::{define_class, msg_send, rc::Retained, DefinedClass, MainThreadOnly};
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSUserDefaults};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 actions!(fan_control, [QuitApp, CloseActiveWindow, DismissOverlay]);
@@ -77,10 +80,106 @@ impl AssetSource for CombinedAssets {
 const ONBOARDED_KEY: &str = "FanControlPanelIntroduced";
 const STATUS_CLICK_DEBOUNCE: Duration = Duration::from_millis(160);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const CLICK_TICK_INTERVAL: Duration = Duration::from_millis(30);
+
+#[derive(Default)]
+struct WakeState {
+    notified: bool,
+    next_id: u64,
+    waker: Option<(u64, Waker)>,
+}
+
+/// Zero-dependency latching async wakeup signal so AppKit status-bar clicks and
+/// URL deep-links wake the GPUI event loop immediately without 30ms busy-polling.
+#[derive(Clone, Default)]
+struct WakeSignal {
+    inner: Arc<Mutex<WakeState>>,
+}
+
+impl WakeSignal {
+    fn notify(&self) {
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.notified = true;
+            guard.waker.take().map(|(_, waker)| waker)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> WakeWait {
+        let id = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.next_id = guard.next_id.wrapping_add(1);
+            guard.next_id
+        };
+        WakeWait {
+            id,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct WakeWait {
+    id: u64,
+    inner: Arc<Mutex<WakeState>>,
+}
+
+impl Future for WakeWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.notified {
+            guard.notified = false;
+            if guard.waker.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                guard.waker = None;
+            }
+            Poll::Ready(())
+        } else {
+            guard.waker = Some((self.id, cx.waker().clone()));
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for WakeWait {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            if guard.waker.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                guard.waker = None;
+            }
+        }
+    }
+}
+
+struct Race<A, B> {
+    first: Pin<Box<A>>,
+    second: Pin<Box<B>>,
+}
+
+impl<A: Future<Output = ()>, B: Future<Output = ()>> Future for Race<A, B> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.first.as_mut().poll(cx).is_ready() || self.second.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn race<A: Future<Output = ()>, B: Future<Output = ()>>(first: A, second: B) -> Race<A, B> {
+    Race {
+        first: Box::pin(first),
+        second: Box::pin(second),
+    }
+}
 
 struct StatusBridgeIvars {
     tx: mpsc::Sender<()>,
+    wake: WakeSignal,
 }
 
 define_class!(
@@ -94,13 +193,14 @@ define_class!(
         #[unsafe(method(togglePanel:))]
         fn toggle_panel(&self, _sender: Option<&objc2::runtime::AnyObject>) {
             let _ = self.ivars().tx.send(());
+            self.ivars().wake.notify();
         }
     }
 );
 
 impl StatusBarTarget {
-    fn new(mtm: MainThreadMarker, tx: mpsc::Sender<()>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(StatusBridgeIvars { tx });
+    fn new(mtm: MainThreadMarker, tx: mpsc::Sender<()>, wake: WakeSignal) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(StatusBridgeIvars { tx, wake });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -186,7 +286,10 @@ fn open_or_show_main(
     section: Section,
     cx: &mut App,
 ) {
-    state.update(cx, |s, cx| s.navigate(section, cx));
+    state.update(cx, |s, cx| {
+        s.poll_tick(true, cx);
+        s.navigate(section, cx);
+    });
 
     let existing = handles.borrow().main;
     if let Some(existing) = existing {
@@ -195,6 +298,7 @@ fn open_or_show_main(
             glass::order_front_window(window);
         });
         if updated.is_ok() {
+            state.update(cx, |_, cx| cx.notify());
             return;
         }
         handles.borrow_mut().main = None;
@@ -283,6 +387,9 @@ fn toggle_popover(
         return;
     }
 
+    // Refresh worker telemetry before showing or creating the popover so frame 1 is live.
+    state.update(cx, |s, cx| s.poll_tick(true, cx));
+
     let anchor_rect = state
         .read(cx)
         .status_bar
@@ -303,6 +410,7 @@ fn toggle_popover(
             glass::order_front_window(window);
         });
         if updated.is_ok() {
+            state.update(cx, |_, cx| cx.notify());
             return;
         }
         let mut h = handles.borrow_mut();
@@ -390,16 +498,20 @@ pub fn run(demo: bool, smoke: bool) {
     load_language(demo);
 
     let (click_tx, click_rx) = mpsc::channel::<()>();
+    let wake_signal = WakeSignal::default();
     let url_open_flag = Rc::new(RefCell::new(false));
     let url_flag_cb = url_open_flag.clone();
+    let url_wake_cb = wake_signal.clone();
 
     let app = gpui_platform::application().with_assets(CombinedAssets);
     app.on_open_urls(move |urls| {
         if urls.iter().any(|u| u == "fancontrol://dashboard") {
             *url_flag_cb.borrow_mut() = true;
+            url_wake_cb.notify();
         }
     });
 
+    let run_wake = wake_signal.clone();
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         // Stay a lightweight menu-bar accessory app (no Dock icon).
@@ -407,7 +519,7 @@ pub fn run(demo: bool, smoke: bool) {
 
         let (status_bar, _bridge_guard) = if !smoke {
             if let Some(mtm) = MainThreadMarker::new() {
-                let target = StatusBarTarget::new(mtm, click_tx.clone());
+                let target = StatusBarTarget::new(mtm, click_tx.clone(), run_wake.clone());
                 let bar = StatusBarController::new(mtm, &target, demo);
                 (Some(bar), Some(target))
             } else {
@@ -533,18 +645,24 @@ pub fn run(demo: bool, smoke: bool) {
             return;
         }
 
-        // Main event loop: fast 30ms dispatch for menu bar clicks and URL deep-links,
-        // throttled 500ms telemetry polling to avoid excessive UI repaints.
+        // Event-driven main loop: status-bar clicks and URL deep-links wake immediately via
+        // WakeSignal, eliminating the 30ms busy-poll while keeping 500ms telemetry/signal ticks.
         let tick_state = state.clone();
         let tick_handles = handles.clone();
         let tick_url = url_open_flag.clone();
+        let loop_wake = run_wake.clone();
         cx.spawn(async move |cx| {
             let _keep_bridge = _bridge_guard;
-            let mut last_poll = Instant::now()
-                .checked_sub(POLL_INTERVAL)
-                .unwrap_or_else(Instant::now);
+            let mut first_tick = true;
             loop {
-                cx.background_executor().timer(CLICK_TICK_INTERVAL).await;
+                if !first_tick {
+                    race(
+                        loop_wake.wait(),
+                        cx.background_executor().timer(POLL_INTERVAL),
+                    )
+                    .await;
+                }
+                first_tick = false;
                 if crate::TERMINATE_REQUEST.load(std::sync::atomic::Ordering::SeqCst) {
                     cx.update(|cx| cx.quit());
                     break;
@@ -559,11 +677,6 @@ pub fn run(demo: bool, smoke: bool) {
                     *f = false;
                     v
                 };
-                let should_poll = click_count > 0 || url_open || last_poll.elapsed() >= POLL_INTERVAL;
-                if !should_poll {
-                    continue;
-                }
-                last_poll = Instant::now();
                 cx.update(|cx| {
                     // Process odd clicks cleanly without silently swallowing toggles.
                     if click_count % 2 == 1 {
@@ -702,4 +815,85 @@ pub fn render_gpui_previews() {
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake};
+
+    struct FlagWaker(AtomicBool);
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct PendingOnce;
+    impl Future for PendingOnce {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    struct ReadyOnce;
+    impl Future for ReadyOnce {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
+    }
+
+    #[test]
+    fn wake_signal_latches_prior_notification_and_wakes_pending_waiter() {
+        let signal = WakeSignal::default();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+
+        // Pre-notified signal resolves on first poll without missing the wakeup.
+        signal.notify();
+        let mut wait = Box::pin(signal.wait());
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+
+        // Subsequent wait stays pending until notify() fires, then wakes immediately.
+        let mut pending = Box::pin(signal.wait());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(!flag.0.load(Ordering::SeqCst));
+
+        // Dropping an unpolled waiter must not clear the active waiter's waker.
+        let unpolled = signal.wait();
+        drop(unpolled);
+
+        signal.notify();
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(pending.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn race_resolves_when_signal_or_timeout_wins_and_rearms_cleanly() {
+        let signal = WakeSignal::default();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+
+        // Timeout branch wins: WakeWait drops and unregisters its waker cleanly.
+        {
+            let mut timed_out = Box::pin(race(signal.wait(), ReadyOnce));
+            assert!(timed_out.as_mut().poll(&mut cx).is_ready());
+        }
+        assert!(signal.inner.lock().unwrap().waker.is_none());
+
+        // Signal branch wins on the next cycle.
+        let mut raced = Box::pin(race(signal.wait(), PendingOnce));
+        assert!(raced.as_mut().poll(&mut cx).is_pending());
+
+        signal.notify();
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(raced.as_mut().poll(&mut cx).is_ready());
+    }
 }

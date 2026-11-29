@@ -478,7 +478,9 @@ impl AppState {
         });
 
         self.refresh_status_bar_now(&view, fresh);
-        cx.notify();
+        if any_window_visible {
+            cx.notify();
+        }
     }
 
     fn refresh_status_bar_now(&mut self, view: &Presentation, fresh: bool) {

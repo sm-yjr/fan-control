@@ -157,10 +157,49 @@ pub fn format_status_bar(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusBarDiff {
+    symbol: bool,
+    title: bool,
+    alpha: bool,
+    tooltip: bool,
+}
+
+impl StatusBarDiff {
+    fn is_empty(self) -> bool {
+        !self.symbol && !self.title && !self.alpha && !self.tooltip
+    }
+}
+
+fn compute_status_bar_diff(
+    previous: Option<(&StatusBarContent, crate::i18n::Lang)>,
+    next: &StatusBarContent,
+    language: crate::i18n::Lang,
+) -> StatusBarDiff {
+    match previous {
+        None => StatusBarDiff {
+            symbol: true,
+            title: true,
+            alpha: true,
+            tooltip: true,
+        },
+        Some((prev, prev_lang)) => {
+            let lang_changed = prev_lang != language;
+            StatusBarDiff {
+                symbol: lang_changed || prev.symbol != next.symbol,
+                title: prev.title != next.title,
+                alpha: prev.alpha.to_bits() != next.alpha.to_bits(),
+                tooltip: lang_changed || prev.tooltip != next.tooltip,
+            }
+        }
+    }
+}
+
 pub(crate) struct StatusBarController {
     pub item: Retained<NSStatusItem>,
     mode: MenuBarDisplayMode,
-    last_symbol: &'static str,
+    last_content: Option<StatusBarContent>,
+    last_language: Option<crate::i18n::Lang>,
 }
 
 impl StatusBarController {
@@ -190,12 +229,14 @@ impl StatusBarController {
         Self {
             item,
             mode,
-            last_symbol: "fanblades",
+            last_content: None,
+            last_language: None,
         }
     }
 
     pub fn set_mode(&mut self, mode: MenuBarDisplayMode, demo: bool) {
         self.mode = mode;
+        self.last_content = None;
         mode.save(demo);
     }
 
@@ -208,26 +249,39 @@ impl StatusBarController {
         message: &str,
     ) {
         let content = format_status_bar(view, cards, fresh, self.mode, message);
+        let language = crate::i18n::current_language();
+        let previous = self.last_content.as_ref().zip(self.last_language);
+        let diff = compute_status_bar_diff(previous, &content, language);
+        if diff.is_empty() {
+            return;
+        }
         let Some(button) = self.item.button(mtm) else {
             return;
         };
-        if self.last_symbol != content.symbol {
+        if diff.symbol {
             let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 &raw_text(content.symbol),
                 Some(&text("Fan Control：打开风扇控制")),
             );
             button.setImage(image.as_deref());
-            self.last_symbol = content.symbol;
         }
-        if content.title.is_empty() {
-            button.setTitle(&raw_text(""));
-            button.setImagePosition(NSCellImagePosition::ImageOnly);
-        } else {
-            button.setTitle(&raw_text(&content.title));
-            button.setImagePosition(NSCellImagePosition::ImageLeading);
+        if diff.title {
+            if content.title.is_empty() {
+                button.setTitle(&raw_text(""));
+                button.setImagePosition(NSCellImagePosition::ImageOnly);
+            } else {
+                button.setTitle(&raw_text(&content.title));
+                button.setImagePosition(NSCellImagePosition::ImageLeading);
+            }
         }
-        button.setAlphaValue(content.alpha);
-        button.setToolTip(Some(&text(&content.tooltip)));
+        if diff.alpha {
+            button.setAlphaValue(content.alpha);
+        }
+        if diff.tooltip {
+            button.setToolTip(Some(&text(&content.tooltip)));
+        }
+        self.last_content = Some(content);
+        self.last_language = Some(language);
     }
 }
 
@@ -364,5 +418,41 @@ mod tests {
             );
         }
         assert_eq!(MenuBarDisplayMode::from_preference_key("unknown"), None);
+    }
+
+    #[test]
+    fn status_bar_diff_skips_unchanged_updates_and_tracks_language() {
+        let state = sample_state(Some(54.2), Some(2100.), ThermalPressure::Nominal);
+        let view = present(&state, true, false);
+        let cards = fan_cards(&state, true);
+        let first = format_status_bar(&view, &cards, true, MenuBarDisplayMode::IconOnly, "ok");
+
+        let initial = compute_status_bar_diff(None, &first, crate::i18n::Lang::Chinese);
+        assert!(initial.symbol && initial.title && initial.alpha && initial.tooltip);
+
+        let unchanged = compute_status_bar_diff(
+            Some((&first, crate::i18n::Lang::Chinese)),
+            &first,
+            crate::i18n::Lang::Chinese,
+        );
+        assert!(unchanged.is_empty());
+
+        let mut tooltip_only = first.clone();
+        tooltip_only.tooltip = "Fan Control · CPU 54.3°C · ok".into();
+        let diff_tooltip = compute_status_bar_diff(
+            Some((&first, crate::i18n::Lang::Chinese)),
+            &tooltip_only,
+            crate::i18n::Lang::Chinese,
+        );
+        assert!(!diff_tooltip.symbol && !diff_tooltip.title && !diff_tooltip.alpha);
+        assert!(diff_tooltip.tooltip);
+
+        let diff_lang = compute_status_bar_diff(
+            Some((&first, crate::i18n::Lang::Chinese)),
+            &first,
+            crate::i18n::Lang::English,
+        );
+        assert!(diff_lang.symbol && diff_lang.tooltip);
+        assert!(!diff_lang.title && !diff_lang.alpha);
     }
 }
