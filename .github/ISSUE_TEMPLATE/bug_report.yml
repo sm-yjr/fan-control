@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a crash, UI glitch, SMC reading issue, or fan control bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Fan Control! Please check that you are on the latest release from [GitHub Releases](https://github.com/sm-yjr/fan-control/releases).
+        **Privacy reminder:** Remove usernames, home directory paths, or personal identifiers before pasting logs.
+  - type: input
+    id: version
+    attributes:
+      label: Fan Control Version
+      placeholder: e.g. 0.7.3
+    validations:
+      required: true
+  - type: input
+    id: mac-model
+    attributes:
+      label: Mac Model & Apple Silicon Chip
+      placeholder: e.g. MacBook Pro 14" (M3 Pro), Mac Studio (M2 Ultra)
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS Version
+      placeholder: e.g. macOS 15.4 / macOS 26.0
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Fan Control...
+        2. Switch mode to...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics / Logs (optional)
+      description: Paste scrubbed control trace or helper logs if relevant.
+      render: text

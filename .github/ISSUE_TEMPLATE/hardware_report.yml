@@ -1,0 +1,40 @@
+name: Apple Silicon Hardware Test Report
+description: Share real-machine sensor, fan control, and sleep/wake verification results for your Mac
+title: "[Hardware]: "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Real-machine verification reports across M1–M5 Macs help make Fan Control safer and more accurate for everyone. Thank you for testing!
+  - type: input
+    id: model
+    attributes:
+      label: Mac Model & Chip
+      placeholder: e.g. MacBook Pro 16" (M4 Max), Mac mini (M4), MacBook Air 13" (M3)
+    validations:
+      required: true
+  - type: input
+    id: os-and-app
+    attributes:
+      label: macOS & Fan Control Version
+      placeholder: e.g. macOS 26.1 / Fan Control 0.7.3
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Verification Checklist
+      options:
+        - label: CPU / GPU temperature readings appear accurate
+        - label: Fan count and hardware min/max RPM bounds detected accurately
+        - label: Privileged helper installation & authorization succeeded
+        - label: Smart Cooling / Fixed RPM / Curve control responds smoothly
+        - label: Returning to System Auto restores firmware control cleanly
+        - label: Sleep / lid-close hands fans back to system and recovers after wake
+        - label: Liquid Glass / visual appearance looks clean in Light & Dark mode
+  - type: textarea
+    id: notes
+    attributes:
+      label: Observations, Sensor Notes, or Issues
+      description: Share anything notable (e.g. missing sensors, noise profile, thermal behavior, or UI glitches).
