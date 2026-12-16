@@ -224,7 +224,7 @@ fn notice(state: &UiSnapshot, fresh: bool, demo: bool, plan: Plan) -> Notice {
         return notice(
             Tone::Danger,
             "温度偏高，正在全力散热",
-            if plan == Plan::System {
+            if plan == Plan::System || !state.helper_ready {
                 "macOS 正在限制性能以控制温度。"
             } else {
                 "安全保护已临时接管，温度回落后恢复你的设置。"
@@ -232,12 +232,25 @@ fn notice(state: &UiSnapshot, fresh: bool, demo: bool, plan: Plan) -> Notice {
             None,
         );
     }
-    if state.safety_active {
+    if state.safety_active && state.helper_ready {
+        let high_temp = fan_core::missing_input_safety_percent(
+            state.snapshot.thermal_pressure,
+            state.snapshot.hottest_silicon(),
+        )
+        .is_some();
         return notice(
-            Tone::Warning,
-            "风扇已交还系统",
-            "控制服务暂时没有响应，macOS 已安全接管风扇。",
-            Some(Action::Reconnect),
+            if high_temp {
+                Tone::Danger
+            } else {
+                Tone::Warning
+            },
+            if high_temp {
+                "温度偏高，正在全力散热"
+            } else {
+                "安全保护已接管"
+            },
+            "安全保护已临时接管，温度回落后恢复你的设置。",
+            None,
         );
     }
     if !state.helper_ready {
@@ -1042,15 +1055,60 @@ mod tests {
         );
 
         let mut handback = base();
+        handback.handback_pending = true;
         handback.safety_active = true;
         assert_eq!(
             present(&handback, true, false).notice.action,
             Some(Action::Reconnect)
         );
-        handback.snapshot.thermal_pressure = ThermalPressure::Critical;
-        assert_eq!(present(&handback, true, false).notice.tone, Tone::Danger);
-        assert_eq!(present(&handback, false, false).notice.tone, Tone::Warning);
-        assert_eq!(present(&handback, false, true).notice.title, "演示模式");
+        assert_eq!(present(&handback, true, false).notice.tone, Tone::Warning);
+
+        let mut thermal_safety = base();
+        thermal_safety.safety_active = true;
+        thermal_safety.snapshot.thermal_pressure = ThermalPressure::Nominal;
+        thermal_safety.snapshot.sensors.push(fan_core::Sensor {
+            key: "Tp01".into(),
+            name: "CPU".into(),
+            group: fan_core::SensorGroup::Cpu,
+            value: Some(105.4),
+        });
+        let hot = present(&thermal_safety, true, false);
+        assert_eq!(hot.notice.tone, Tone::Danger);
+        assert_eq!(hot.notice.title, "温度偏高，正在全力散热");
+        assert_eq!(
+            hot.notice.body,
+            "安全保护已临时接管，温度回落后恢复你的设置。"
+        );
+        assert_eq!(hot.notice.action, None);
+        assert!(hot.controls_enabled);
+
+        thermal_safety.snapshot.sensors.clear();
+        let curve_safety = present(&thermal_safety, true, false);
+        assert_eq!(curve_safety.notice.tone, Tone::Warning);
+        assert_eq!(curve_safety.notice.title, "安全保护已接管");
+        assert_eq!(
+            curve_safety.notice.body,
+            "安全保护已临时接管，温度回落后恢复你的设置。"
+        );
+        assert_eq!(curve_safety.notice.action, None);
+
+        thermal_safety.helper_ready = false;
+        assert_eq!(
+            present(&thermal_safety, true, false).notice.title,
+            "需要一次授权"
+        );
+        thermal_safety.snapshot.thermal_pressure = ThermalPressure::Critical;
+        let read_only_hot = present(&thermal_safety, true, false);
+        assert_eq!(read_only_hot.notice.tone, Tone::Danger);
+        assert_eq!(read_only_hot.notice.body, "macOS 正在限制性能以控制温度。");
+        assert_eq!(
+            present(&thermal_safety, false, false).notice.tone,
+            Tone::Warning
+        );
+        assert_eq!(
+            present(&thermal_safety, false, true).notice.title,
+            "演示模式"
+        );
 
         let mut failed = base();
         failed

@@ -6,6 +6,12 @@
 
 ## 迁移范围
 
+### 2026-12-16：0.7.4 高温安全保护状态提示修复
+
+本次在 `main` 分支修复高温触发安全保护时界面误报控制服务无响应的缺陷：`worker.rs` 将故障回退与温控 `safety_override` 合并发布到 `safety_active`，此前 `presenter.rs` 仅对 `ThermalPressure::Serious | Critical` 展示高温接管，导致硅温达到 96°C 以上（或曲线触发安全底线）但系统热压力仍为 `Nominal` / `Fair` 时落入旧故障分支并显示“风扇已交还系统 / 控制服务暂时没有响应 / 重新连接”。修复后在 `presenter.rs` 区分 `handback_pending` 与 `safety_active && helper_ready`，高温紧急阈值触发时展示 `Tone::Danger`（“温度偏高，正在全力散热”且状态栏切换火焰图标），曲线底线触发时展示 `Tone::Warning`（“安全保护已接管”），控制服务未就绪时不再宣称已接管，并在 `presenter.rs` 与 `status_bar.rs` 补充回归测试。
+
+底层 `fan-core` 算法、SMC 读写、helper 协议 9、租约与睡眠恢复路径均未改动。本地与 CI 验证覆盖 rustfmt、Clippy（零警告）、全部 Rust 工作区测试（含 Rust 1.98.0 MSRV）、中英文 `--ui-smoke`、Widget 单元测试、Developer ID 由内到外签名、独立 helper `otool -L` 隔离与 Sparkle 运行时检查。用户明确授权按本地预构建路线发布 `v0.7.4`；真实桌面深浅色与 Liquid Glass 实机观感、VoiceOver 实操、真实硬件写入回读及旧版自动更新实测继续保留未验证状态，不计为通过。
+
 ### 2026-11-29：0.7.3 后台常驻 CPU 与唤醒频次优化
 
 本次在 `main` 分支针对菜单栏后台常驻开销进行三项前端性能优化：`AppState::poll_tick` 改为仅在主窗口或浮窗可见时调用 `cx.notify()`，并在创建或重新显示窗口前立即拉取最新快照，消除隐藏 GPUI 窗口的每 500ms 无效重绘；`gpui_ui/mod.rs` 引入零依赖 `WakeSignal`（带等待者归属校验）实现状态栏点击与 URL 回调的即时唤醒，移除每秒 33 次的 30ms 空轮询并保留 500ms 周期采样与安全退出响应；`StatusBarController` 缓存上次 `StatusBarContent` 与界面语言并按字段差异更新，避免内容未变时重复调用 AppKit 菜单栏接口。

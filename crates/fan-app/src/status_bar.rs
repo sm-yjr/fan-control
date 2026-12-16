@@ -396,6 +396,20 @@ mod tests {
         assert_eq!(content.symbol, "flame.fill");
         assert_eq!(content.title, " 101°");
 
+        let mut silicon_hot = sample_state(Some(105.4), Some(4898.), ThermalPressure::Nominal);
+        silicon_hot.safety_active = true;
+        let s_hot_view = present(&silicon_hot, true, false);
+        let s_hot_cards = fan_cards(&silicon_hot, true);
+        let s_hot_content = format_status_bar(
+            &s_hot_view,
+            &s_hot_cards,
+            true,
+            MenuBarDisplayMode::Temperature,
+            "",
+        );
+        assert_eq!(s_hot_content.symbol, "flame.fill");
+        assert_eq!(s_hot_content.title, " 105°");
+
         let stopped = sample_state(Some(42.), Some(0.), ThermalPressure::Nominal);
         let s_view = present(&stopped, true, false);
         let s_cards = fan_cards(&stopped, true);
